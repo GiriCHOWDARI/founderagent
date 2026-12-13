@@ -1,0 +1,20 @@
+{
+  "command": "python3 webhook_server.py",
+  "build_path": ".",
+  "stack": "python_3_13",
+  "memory": 512,
+  "env_variables": {
+    "LLM_PROVIDER": "groq",
+    "GROQ_API_KEY": "REPLACE_WITH_YOUR_REAL_GROQ_KEY",
+    "GEMINI_API_KEY": "REPLACE_WITH_YOUR_REAL_GEMINI_KEY",
+    "GMAIL_MODE": "real",
+    "OVERSHARE_MODE": "real",
+    "SLACK_SIGNING_SECRET": "dev_secret_for_local_testing",
+    "ENABLE_SCHEDULER": "true",
+    "DLP_POLL_SECONDS": "600",
+    "OVERSHARE_POLL_SECONDS": "600",
+    "JOB_TRACKER_POLL_SECONDS": "7200",
+    "ENABLE_EMAIL_ALERTS": "true"
+  },
+  "catalyst_auth": false
+}

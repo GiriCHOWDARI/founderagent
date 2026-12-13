@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>DLP Email Agent — Review Dashboard</title>
+<script src="https://unpkg.com/react@18/umd/react.development.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<style>
+  :root {
+    --navy: #0f1b3d;
+    --navy-light: #1b2a5c;
+    --teal: #0f6e6e;
+    --bg: #eef1f6;
+    --card: #ffffff;
+    --border: #e2e6ee;
+    --text: #1b2338;
+    --muted: #6b7489;
+    --red: #c0392b;
+    --orange: #d9822b;
+    --green: #1f8a4c;
+  }
+  * { box-sizing: border-box; }
+  body {
+    font-family: -apple-system, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    margin: 0;
+    color: var(--text);
+  }
+  .topbar {
+    background: linear-gradient(120deg, var(--navy) 0%, var(--navy-light) 100%);
+    color: white;
+    padding: 1.75rem 2rem 2.25rem;
+  }
+  .topbar h1 { margin: 0 0 0.3rem; font-size: 1.5rem; font-weight: 700; letter-spacing: -0.01em; }
+  .topbar p { margin: 0; color: #c7cfe6; font-size: 0.92rem; max-width: 640px; }
+  .nav { display: flex; gap: 1.1rem; margin-top: 1rem; }
+  .nav a {
+    color: #c7cfe6; text-decoration: none; font-size: 0.82rem; font-weight: 600;
+    padding: 0.3rem 0; border-bottom: 2px solid transparent;
+  }
+  .nav a.active { color: white; border-bottom-color: var(--teal); }
+  .nav a:hover { color: white; }
+  .container { max-width: 1080px; margin: -1.25rem auto 2.5rem; padding: 0 1.5rem; }
+  .section { margin-top: 2.25rem; }
+  .section-header { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 0.9rem; flex-wrap: wrap; gap: 0.5rem; }
+  .section-header h2 { font-size: 1.1rem; margin: 0; }
+  .section-header .tag {
+    font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.04em;
+    color: var(--teal); font-weight: 700; background: #e3f4f3; padding: 0.2rem 0.55rem; border-radius: 4px;
+  }
+  .card {
+    background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+    box-shadow: 0 1px 2px rgba(16,24,48,0.04), 0 8px 24px rgba(16,24,48,0.04);
+  }
+  .stat-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 0.85rem; margin-bottom: 1.1rem; }
+  .stat-tile { padding: 1rem 1.1rem; }
+  .stat-tile .num { font-size: 1.6rem; font-weight: 700; line-height: 1; }
+  .stat-tile .label { font-size: 0.78rem; color: var(--muted); margin-top: 0.35rem; }
+  .stat-offers .num { color: var(--red); }
+  .stat-next .num { color: var(--orange); }
+  .stat-rejections .num { color: var(--muted); }
+  .stat-total .num { color: var(--navy); }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 0.8rem 1.1rem; border-bottom: 1px solid var(--border); font-size: 0.87rem; vertical-align: top; }
+  th { background: #f6f8fb; color: var(--muted); font-weight: 600; font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.03em; }
+  tr:last-child td { border-bottom: none; }
+  .pill { display: inline-block; padding: 0.15rem 0.55rem; border-radius: 99px; font-size: 0.74rem; font-weight: 700; }
+  .pill-high { background: #fbe9e7; color: var(--red); }
+  .pill-medium { background: #fdf1e0; color: var(--orange); }
+  .pill-low { background: #e8f5ec; color: var(--green); }
+  .status { font-size: 0.8rem; font-weight: 600; }
+  .status-pending { color: var(--muted); }
+  .status-approved { color: var(--green); }
+  .status-rejected { color: var(--red); }
+  .agent-badge { font-size: 0.74rem; color: var(--navy-light); font-weight: 600; }
+  button { border: none; border-radius: 6px; padding: 0.4rem 0.85rem; font-size: 0.82rem; cursor: pointer; margin-right: 0.4rem; font-weight: 600; }
+  .approve { background: var(--teal); color: white; }
+  .reject { background: #f0f1f5; color: var(--text); }
+  button:disabled { opacity: 0.35; cursor: default; }
+  .scan-btn { background: var(--navy); color: white; padding: 0.55rem 1.1rem; font-size: 0.85rem; }
+  .empty { padding: 2.25rem; text-align: center; color: var(--muted); font-size: 0.88rem; }
+  .empty code { background: #f0f1f5; padding: 0.15rem 0.4rem; border-radius: 4px; }
+  .subtitle { color: var(--muted); font-size: 0.85rem; margin: 0.35rem 0 0; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useEffect, useCallback } = React;
+
+function useActions() {
+  const [actions, setActions] = useState([]);
+  const [error, setError] = useState(null);
+
+  const load = useCallback(async () => {
+    try {
+      const res = await fetch("/api/pending-actions");
+      if (!res.ok) throw new Error("Failed to load");
+      setActions(await res.json());
+      setError(null);
+    } catch (err) {
+      setError(err.message);
+    }
+  }, []);
+
+  useEffect(() => {
+    load();
+    const id = setInterval(load, 3000);
+    return () => clearInterval(id);
+  }, [load]);
+
+  return { actions, error, reload: load };
+}
+
+function Nav({ active }) {
+  const tabs = [
+    { href: "/dashboard/dlp/", label: "DLP Email Agent", key: "dlp" },
+    { href: "/dashboard/oversharing/", label: "Oversharing Risk Agent", key: "oversharing" },
+    { href: "/dashboard/job-tracker/", label: "Job Application Tracker", key: "job_tracker" },
+  ];
+  return (
+    <div className="nav">
+      {tabs.map(t => (
+        <a key={t.key} href={t.href} className={t.key === active ? "active" : ""}>{t.label}</a>
+      ))}
+    </div>
+  );
+}
+
+function ReviewTable({ actions, reload }) {
+  const [busyId, setBusyId] = useState(null);
+  const rows = actions.filter(a => a.agent_source === "DLP Email Agent");
+
+  async function decide(actionId, decision) {
+    setBusyId(actionId);
+    try {
+      const res = await fetch(`/api/pending-actions/${actionId}/decision`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ decision }),
+      });
+      if (!res.ok) throw new Error("Decision failed");
+      await reload();
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  return (
+    <div className="section">
+      <div className="section-header">
+        <h2>Email Review Queue</h2>
+        <span className="tag">Reads your real Gmail (read-only)</span>
+      </div>
+      <p className="subtitle">Scans your inbox for sensitive data exposure (PII, credentials, financial info). Nothing is ever quarantined for real until you approve it here.</p>
+      <div className="card" style={{marginTop: "0.9rem"}}>
+        {rows.length === 0 ? (
+          <div className="empty">No pending actions right now. Scanning automatically in the background every few minutes -- or trigger a scan immediately with: <code>curl -X POST http://localhost:8000/webhooks/email</code></div>
+        ) : (
+          <table>
+            <thead><tr><th>Summary</th><th>Risk</th><th>Status</th><th></th></tr></thead>
+            <tbody>
+              {rows.map(a => (
+                <tr key={a.id}>
+                  <td>{a.summary}</td>
+                  <td><span className={`pill pill-${a.risk_level}`}>{a.risk_level.toUpperCase()}</span></td>
+                  <td className={`status status-${a.status}`}>{a.status}</td>
+                  <td>
+                    <button className="approve" disabled={a.status !== "pending" || busyId === a.id}
+                            onClick={() => decide(a.id, "approved")}>Approve</button>
+                    <button className="reject" disabled={a.status !== "pending" || busyId === a.id}
+                            onClick={() => decide(a.id, "rejected")}>Reject</button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function Dashboard() {
+  const { actions, error, reload } = useActions();
+  return (
+    <div>
+      <div className="topbar">
+        <h1>DLP Email Agent</h1>
+        <p>Scans your real Gmail inbox and flags anything that looks like sensitive data exposure, for a human to approve or reject.</p>
+        <Nav active="dlp" />
+      </div>
+      <div className="container">
+        {error && <p style={{color: "var(--red)"}}>Error: {error}</p>}
+        <ReviewTable actions={actions} reload={reload} />
+      </div>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<Dashboard />);
+
+</script>
+</body>
+</html>

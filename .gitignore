@@ -1,0 +1,51 @@
+# OAuth secrets -- NEVER commit these. credentials.json is your Google Cloud
+# OAuth client secret; token.json contains a live refresh token for your
+# real Gmail/Drive account. Both are personal to you and must stay local.
+credentials.json
+token.json
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+
+# Dependencies vendored locally for Zoho Catalyst deployment
+# (installed via: pip install --target . -r requirements.txt)
+# These are hundreds of MB of third-party code -- never commit them.
+# If you vendor dependencies into this folder for a Catalyst deploy,
+# list each top-level package folder it creates here, e.g.:
+anthropic/
+openai/
+google/
+google_auth_oauthlib/
+google_auth_httplib2/
+googleapiclient/
+httplib2/
+uritemplate/
+cachetools/
+pyasn1/
+pyasn1_modules/
+rsa/
+oauthlib/
+requests_oauthlib/
+fastapi/
+starlette/
+uvicorn/
+httpx/
+httpcore/
+h11/
+anyio/
+sniffio/
+idna/
+certifi/
+pydantic/
+pydantic_core/
+annotated_types/
+click/
+bin/
+*.dist-info/
+*.libs/
+
+# Env files if you ever create one
+.env
