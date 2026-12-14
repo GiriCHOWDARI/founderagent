@@ -86,6 +86,7 @@ per agent — that reusability is the point.
 | `dlp_agent.py` / `oversharing_agent.py` / `job_tracker_agent.py` | Each agent's own tools + system prompt, run through the shared `agent_core.run_loop`. |
 | `gmail_real_client.py` | Real (read-only) Gmail + Drive access via OAuth2. Structurally has no write path for reading — it can't modify your inbox or Drive by mistake. The one write capability, `send_email`, is scoped only to emailing yourself (Job Tracker's optional offer-alert). |
 | `pending_store.py` | The shared, in-memory approval queue, tagged with `agent_source` so each dashboard filters to its own agent's rows. **In-memory — resets on every restart/redeploy** (see "Known limitations"). |
+| `agent_status.py` | Shared, in-memory run-history tracker for all 3 agents — records every scheduled AND manual run's outcome. Backs `GET /api/scheduler-status` (heartbeat + visible errors). Same in-memory caveat as `pending_store.py`. |
 | `webhook_server.py` | The FastAPI app: manual trigger endpoints, the shared REST API (`/api/pending-actions`) all 3 dashboards use, and the background scheduler that runs each agent continuously. Reads `X_ZOHO_CATALYST_LISTEN_PORT` so it runs unchanged locally or on Catalyst AppSail. |
 | `static/dlp/`, `static/oversharing/`, `static/job_tracker/` | Three separate no-build React dashboard pages, each polling the shared API every 3 seconds. |
 | `app-config.json` | Zoho Catalyst AppSail deployment config — startup command, stack, env vars. |
@@ -187,19 +188,35 @@ catalyst deploy appsail --name foundersofficeagent -ni
 - **No persistent log/metrics store.** Catalyst's own log API has been
   unreliable for this project when queried over a wide time window;
   logs are real (confirmed via direct `curl` + narrower time windows)
-  but not yet piped anywhere durable.
-- **Job Tracker and DLP each process one new email per LLM call,
-  single-threaded.** Fine at this volume; would need batching for a
-  busier inbox.
-- **No automated alerting if a scheduled run silently stops** (e.g. the
-  process restarts and the `asyncio` scheduler task isn't recreated
-  for some unexpected reason) — you'd notice via the dashboard going
-  quiet, not a push notification.
+  but not yet piped anywhere durable. `agent_status.py` (below) covers
+  the most urgent part of this gap without a new dependency.
+- **Credentials are not deployed automatically.** `credentials.json`
+  and `token.json` are gitignored on purpose (they're personal OAuth
+  secrets) — they must be copied into whatever folder you deploy from,
+  every time, or every agent fails every run with a clear
+  `credentials.json not found` error (visible at
+  `/api/scheduler-status`, see below).
+
+### Fixed this session (previously listed here as limitations)
+
+- **Batching** — DLP and Oversharing previously checked exactly 1
+  email/file per run; Job Tracker already checked 5. All three now
+  check `AGENT_BATCH_SIZE` (default 5, env-configurable) per run,
+  scheduled or manual.
+- **Scheduler heartbeat + manual-trigger visibility** — new
+  `agent_status.py` records every run's outcome (scheduled or manual),
+  and `GET /api/scheduler-status` exposes, per agent: last run time,
+  last status, consecutive failures, a `stale` flag (true once a run is
+  overdue by more than 2x its expected interval), and the last 10 runs'
+  history with error detail. A manual trigger's response now also
+  includes `"check_status_at": "/api/scheduler-status"` so a caller
+  knows where to check the outcome, since the HTTP response itself
+  returns before the real work finishes.
 
 ## Next steps to make this fully production-grade
 
 - Swap `pending_store`'s in-memory list and each agent's dedup `set()`
   for Redis with a TTL, so both survive a restart.
 - Add tracing (e.g. LangFuse) to measure latency/cost per run.
-- Batch multiple emails per LLM call instead of one-at-a-time, once
-  inbox volume justifies it.
+- Push `/api/scheduler-status`'s `stale` flag to a real alert channel
+  (email/Slack/PagerDuty) instead of requiring someone to poll it.

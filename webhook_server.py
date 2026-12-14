@@ -31,6 +31,13 @@ from dlp_agent import run_dlp_agent
 from oversharing_agent import run_oversharing_agent
 from job_tracker_agent import run_job_tracker_agent
 import pending_store
+import agent_status
+
+# How many emails/files each agent checks per run (scheduled tick, or one
+# manual trigger). Previously DLP/Oversharing checked exactly 1 per run --
+# Job Tracker already did 5. This brings all 3 in line and meaningfully
+# raises throughput without changing the per-item tool-calling shape.
+AGENT_BATCH_SIZE = int(os.environ.get("AGENT_BATCH_SIZE", 5))
 
 app = FastAPI(title="Founder's Office Agent Webhook Service")
 
@@ -51,49 +58,63 @@ async def email_webhook(background_tasks: BackgroundTasks):
 
     No signature scheme shown here since this endpoint is a stand-in for
     Gmail's Cloud Pub/Sub push model, which authenticates differently
-    (via a signed JWT from Google) -- the /webhooks/slack endpoint above
-    is the one that demonstrates the HMAC pattern in full.
+    (via a signed JWT from Google).
     """
-    background_tasks.add_task(handle_new_email_event)
-    return {"status": "accepted"}
+    background_tasks.add_task(_run_tracked, "DLP Email Agent", handle_new_email_event, "manual")
+    return {"status": "accepted", "agent": "DLP Email Agent", "check_status_at": "/api/scheduler-status"}
 
 
-def handle_new_email_event():
-    print("[Background] New email event -- running DLP triage agent")
-    run_dlp_agent("Fetch the next new email and triage it for sensitive data exposure.")
+def handle_new_email_event(passes: int = AGENT_BATCH_SIZE):
+    print(f"[Background] New email event -- running DLP triage agent ({passes} email(s))")
+    for _ in range(passes):
+        run_dlp_agent("Fetch the next new email and triage it for sensitive data exposure.")
 
 
 @app.post("/webhooks/drive-share")
 async def drive_share_webhook(background_tasks: BackgroundTasks):
     """Simulates a Google Drive sharing-permission-changed event arriving
     (stand-in for a real Drive push notification channel)."""
-    background_tasks.add_task(handle_drive_share_event)
-    return {"status": "accepted"}
+    background_tasks.add_task(_run_tracked, "Oversharing Risk Agent", handle_drive_share_event, "manual")
+    return {"status": "accepted", "agent": "Oversharing Risk Agent", "check_status_at": "/api/scheduler-status"}
 
 
-def handle_drive_share_event():
-    print("[Background] Drive sharing event -- running Oversharing Risk agent")
-    run_oversharing_agent(
-        "Check recently shared files for anything shared too broadly given "
-        "what it contains, and flag any real risk for human review."
-    )
+def handle_drive_share_event(passes: int = AGENT_BATCH_SIZE):
+    print(f"[Background] Drive sharing event -- running Oversharing Risk agent ({passes} file(s))")
+    for _ in range(passes):
+        run_oversharing_agent(
+            "Check recently shared files for anything shared too broadly given "
+            "what it contains, and flag any real risk for human review."
+        )
 
 
 @app.post("/api/job-tracker/scan")
-async def job_tracker_scan(background_tasks: BackgroundTasks, passes: int = 5):
+async def job_tracker_scan(background_tasks: BackgroundTasks, passes: int = AGENT_BATCH_SIZE):
     """Personal section of the dashboard: scans several recent real emails
     (read-only) for job-application status updates. Purely informational --
     no approve/reject step, nothing is ever written back to Gmail."""
-    background_tasks.add_task(_run_job_tracker_passes, passes)
-    return {"status": "scanning", "passes": passes}
+    background_tasks.add_task(_run_tracked, "Job Tracker Agent", _run_job_tracker_passes, "manual", passes)
+    return {"status": "scanning", "passes": passes, "check_status_at": "/api/scheduler-status"}
 
 
-def _run_job_tracker_passes(passes: int):
+def _run_job_tracker_passes(passes: int = AGENT_BATCH_SIZE):
     for _ in range(passes):
         run_job_tracker_agent(
             "Check the next recent email for a job-application status "
             "update (offer, next steps, or rejection) and note it if found."
         )
+
+
+def _run_tracked(agent_name: str, work_fn, trigger: str, *args):
+    """Wraps any agent run (scheduled OR manual) so its outcome is always
+    recorded -- this is what makes a manual-trigger failure visible at
+    GET /api/scheduler-status instead of silently vanishing once the
+    webhook's immediate 'accepted' response has already been sent."""
+    try:
+        work_fn(*args)
+        agent_status.record_run(agent_name, "ok", trigger=trigger)
+    except Exception as e:
+        print(f"[{trigger}] {agent_name} run failed: {e}")
+        agent_status.record_run(agent_name, "failed", detail=str(e), trigger=trigger)
 
 
 # --- REST API the React dashboard talks to -------------------------------
@@ -136,6 +157,16 @@ def health():
     return {"status": "ok"}
 
 
+@app.get("/api/scheduler-status")
+def scheduler_status():
+    """Heartbeat + visible run history for all 3 agents, scheduled and
+    manual runs alike. Fixes two of this project's own documented gaps:
+    'no alerting if the scheduler silently stops' (the 'stale' flag) and
+    'manual-trigger errors are invisible to the caller' (recent_history
+    shows every run's outcome, success or failure, with the error text)."""
+    return agent_status.get_status()
+
+
 # --- Continuous background scanning (no curl / button click needed) -----
 #
 # Each agent now runs itself on a timer, in addition to still being
@@ -159,16 +190,22 @@ async def _scheduled_loop(name: str, interval_seconds: int, startup_delay: int, 
         try:
             print(f"[Scheduler] Running {name} (next run in {interval_seconds}s)")
             work_fn(*args)
+            agent_status.record_run(name, "ok", trigger="scheduler")
         except Exception as e:
             # A failed scheduled run (e.g. a transient API error) must
             # never kill the whole scheduler loop -- just log and retry
             # next interval.
             print(f"[Scheduler] {name} run failed, will retry next interval: {e}")
+            agent_status.record_run(name, "failed", detail=str(e), trigger="scheduler")
         await asyncio.sleep(interval_seconds)
 
 
 @app.on_event("startup")
 async def _start_background_schedulers():
+    agent_status.set_expected_interval("DLP Email Agent", DLP_POLL_SECONDS)
+    agent_status.set_expected_interval("Oversharing Risk Agent", OVERSHARE_POLL_SECONDS)
+    agent_status.set_expected_interval("Job Tracker Agent", JOB_TRACKER_POLL_SECONDS)
+
     if not ENABLE_SCHEDULER:
         print("[Scheduler] Disabled (ENABLE_SCHEDULER=false) -- use the manual "
               "webhooks / Scan button instead.")
@@ -176,11 +213,12 @@ async def _start_background_schedulers():
     print(
         f"[Scheduler] Continuous scanning enabled -- DLP every "
         f"{DLP_POLL_SECONDS}s, Oversharing every {OVERSHARE_POLL_SECONDS}s, "
-        f"Job Tracker every {JOB_TRACKER_POLL_SECONDS}s."
+        f"Job Tracker every {JOB_TRACKER_POLL_SECONDS}s. Batch size: "
+        f"{AGENT_BATCH_SIZE} item(s) per run."
     )
     asyncio.create_task(_scheduled_loop("DLP Email Agent", DLP_POLL_SECONDS, 5, handle_new_email_event))
     asyncio.create_task(_scheduled_loop("Oversharing Risk Agent", OVERSHARE_POLL_SECONDS, 35, handle_drive_share_event))
-    asyncio.create_task(_scheduled_loop("Job Tracker Agent", JOB_TRACKER_POLL_SECONDS, 65, _run_job_tracker_passes, 5))
+    asyncio.create_task(_scheduled_loop("Job Tracker Agent", JOB_TRACKER_POLL_SECONDS, 65, _run_job_tracker_passes))
 
 
 # Three separate no-build React dashboards, one per agent, each its own URL:

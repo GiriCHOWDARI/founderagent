@@ -47,14 +47,16 @@ def test_full_review_pipeline():
     with patch("webhook_server.run_dlp_agent", side_effect=fake_run_dlp_agent):
         resp = client.post("/webhooks/email")
         assert resp.status_code == 200
-        assert resp.json() == {"status": "accepted"}
+        assert resp.json()["status"] == "accepted"
 
     # TestClient runs BackgroundTasks synchronously before returning the
-    # response in recent FastAPI/Starlette versions, so the action should
-    # already be visible here.
+    # response in recent FastAPI/Starlette versions, so the action(s) should
+    # already be visible here. One webhook call now does AGENT_BATCH_SIZE
+    # passes (default 5), so the mock -- called once per pass -- produces
+    # that many pending actions, not just one.
     resp = client.get("/api/pending-actions")
     actions = resp.json()
-    assert len(actions) == 1
+    assert len(actions) == webhook_server.AGENT_BATCH_SIZE
     assert actions[0]["status"] == "pending"
     assert actions[0]["risk_level"] == "high"
     assert actions[0]["agent_source"] == "DLP Email Agent"
@@ -90,7 +92,7 @@ def test_oversharing_agent_feeds_same_dashboard():
         assert resp.status_code == 200
 
     actions = client.get("/api/pending-actions").json()
-    assert len(actions) == 1
+    assert len(actions) == webhook_server.AGENT_BATCH_SIZE
     assert actions[0]["agent_source"] == "Oversharing Risk Agent"
     action_id = actions[0]["id"]
 
@@ -101,7 +103,30 @@ def test_oversharing_agent_feeds_same_dashboard():
     print("\nBoth agents proven to share one review queue/API correctly.")
 
 
+def test_scheduler_status_records_manual_runs():
+    """GET /api/scheduler-status should reflect a manual trigger's outcome --
+    this is the fix for 'manual-trigger errors are invisible to the caller'."""
+    client = TestClient(webhook_server.app)
+    pending_store._actions.clear()
+
+    def fake_run_job_tracker_agent(task: str):
+        pass  # no update found this pass -- a legitimate, non-error outcome
+
+    with patch("webhook_server.run_job_tracker_agent", side_effect=fake_run_job_tracker_agent):
+        resp = client.post("/api/job-tracker/scan")
+        assert resp.status_code == 200
+        assert resp.json()["check_status_at"] == "/api/scheduler-status"
+
+    status = client.get("/api/scheduler-status").json()
+    assert "Job Tracker Agent" in status
+    assert status["Job Tracker Agent"]["last_status"] == "ok"
+    assert status["Job Tracker Agent"]["recent_history"][0]["trigger"] == "manual"
+
+    print("[3/3] Manual trigger outcome now visible at /api/scheduler-status.")
+
+
 if __name__ == "__main__":
     test_full_review_pipeline()
     test_oversharing_agent_feeds_same_dashboard()
+    test_scheduler_status_records_manual_runs()
     print("OK")
