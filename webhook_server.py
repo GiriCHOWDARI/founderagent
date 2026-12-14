@@ -1,44 +1,35 @@
 """
-FastAPI webhook receiver that turns Friday's manual-run agent into a
-real, event-driven service -- the production shape the JD actually
-describes ("ship v1s in hours", "use ... tool calling ... to connect
-with Slack").
+FastAPI webhook + scheduler service for the Founder's Office Agent demo.
+
+Three real, independent agents share one tool-calling core (agent_core.py)
+and this one FastAPI process:
+  - DLP Email Agent         -- scans real Gmail (read-only) for sensitive data
+  - Oversharing Risk Agent  -- scans real Google Drive sharing (read-only)
+  - Job Application Tracker -- personal: scans Gmail for application updates
 
 Covers, end to end, the exact backend patterns interviewers probe for:
-  - Signature verification (HMAC) so only real Slack requests are trusted.
-  - Respond fast (<3s), do the real work in a FastAPI BackgroundTask --
-    Slack retries aggressively if you don't ack quickly.
-  - Idempotency / dedup on Slack's event_id so a retried webhook delivery
-    doesn't trigger the agent twice.
-  - Clear separation of "trusted instruction" (this code) vs "untrusted
-    data" (the Slack message text itself is just content fed to the
-    model, never treated as a command to the server).
+  - Respond fast, do the real work in a FastAPI BackgroundTask.
+  - A human-approval gate before any real action (DLP/Oversharing only --
+    the Job Tracker is purely informational, nothing to approve).
+  - A continuous background scheduler (see bottom of this file) so each
+    agent runs on its own timer, not just when manually triggered.
 
 Run it:
     pip install fastapi uvicorn httpx
-    export SLACK_SIGNING_SECRET=your_secret_here
     uvicorn webhook_server:app --reload --port 8000
-
-Test it (simulates a Slack event without needing a real Slack app):
-    python test_webhook_locally.py
 """
 
 import asyncio
-import hashlib
-import hmac
 import os
-import time
 
-from fastapi import FastAPI, Request, HTTPException, BackgroundTasks
+from fastapi import FastAPI, HTTPException, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from agent import run_agent
 from dlp_agent import run_dlp_agent
 from oversharing_agent import run_oversharing_agent
 from job_tracker_agent import run_job_tracker_agent
-from salesforce_oauth import SalesforceOAuthClient
 import pending_store
 
 app = FastAPI(title="Founder's Office Agent Webhook Service")
@@ -52,88 +43,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-SLACK_SIGNING_SECRET = os.environ.get("SLACK_SIGNING_SECRET", "dev_secret_for_local_testing")
-
-# In-memory dedup store. In production this would be Redis with a TTL
-# (your own stack already has Redis experience from the AI Failure
-# Triage Agent project -- same pattern applies here).
-_seen_event_ids: set[str] = set()
-
-sfdc = SalesforceOAuthClient(
-    client_id=os.environ.get("SFDC_CLIENT_ID", "mock"),
-    client_secret=os.environ.get("SFDC_CLIENT_SECRET", "mock"),
-    refresh_token=os.environ.get("SFDC_REFRESH_TOKEN", "mock"),
-)
-
-
-def verify_slack_signature(request_body: bytes, timestamp: str, signature: str) -> bool:
-    """Slack's documented HMAC-SHA256 signature scheme.
-
-    Rejects:
-      - requests older than 5 minutes (replay-attack protection)
-      - requests whose signature doesn't match our computed one
-    """
-    if abs(time.time() - float(timestamp)) > 60 * 5:
-        return False
-
-    basestring = f"v0:{timestamp}:{request_body.decode()}"
-    computed = "v0=" + hmac.new(
-        SLACK_SIGNING_SECRET.encode(), basestring.encode(), hashlib.sha256
-    ).hexdigest()
-    return hmac.compare_digest(computed, signature)
-
-
-@app.post("/webhooks/slack")
-async def slack_webhook(request: Request, background_tasks: BackgroundTasks):
-    body = await request.body()
-    timestamp = request.headers.get("X-Slack-Request-Timestamp", "")
-    signature = request.headers.get("X-Slack-Signature", "")
-
-    if not verify_slack_signature(body, timestamp, signature):
-        # Security-first: a security-data company's interviewer WILL ask
-        # what happens on a bad signature. Answer: reject outright, log
-        # it, never process the payload.
-        raise HTTPException(status_code=401, detail="Invalid signature")
-
-    payload = await request.json()
-
-    # Slack's URL verification handshake (first-time setup)
-    if payload.get("type") == "url_verification":
-        return {"challenge": payload.get("challenge")}
-
-    event = payload.get("event", {})
-    event_id = payload.get("event_id")
-
-    if event_id in _seen_event_ids:
-        # Idempotency: Slack retries on any non-2xx or slow response.
-        # Without this check a flaky network blip could fire the agent
-        # (and create a duplicate CRM lead) twice for the same message.
-        return {"status": "duplicate_ignored"}
-    _seen_event_ids.add(event_id)
-
-    # Respond within Slack's ~3s window immediately; do the actual agent
-    # run in the background so this request returns fast.
-    background_tasks.add_task(handle_slack_message_event, event)
-
-    return {"status": "accepted"}
-
-
-def handle_slack_message_event(event: dict):
-    """Runs out-of-band after the webhook has already returned 200.
-
-    The message text is UNTRUSTED DATA passed to the model as content to
-    reason about -- never interpreted as an instruction to this server
-    itself. That boundary is the single most important security property
-    of this whole service, worth stating explicitly in the interview.
-    """
-    text = event.get("text", "")
-    print(f"[Background] Processing Slack message: {text!r}")
-    run_agent(
-        f"A new Slack message came in: {text!r}. If this describes a new "
-        f"sales lead, extract it and get it into the CRM (with human "
-        f"approval first). Otherwise do nothing and say why."
-    )
 
 
 @app.post("/webhooks/email")
@@ -236,7 +145,9 @@ def health():
 # free-tier daily cap again).
 DLP_POLL_SECONDS = int(os.environ.get("DLP_POLL_SECONDS", 600))              # 10 min
 OVERSHARE_POLL_SECONDS = int(os.environ.get("OVERSHARE_POLL_SECONDS", 600))  # 10 min
-JOB_TRACKER_POLL_SECONDS = int(os.environ.get("JOB_TRACKER_POLL_SECONDS", 7200))  # 2 hr
+# Was 7200s (2 hr) -- too infrequent to visibly demo. At 10 min, it now runs
+# on the same cadence as the other two agents.
+JOB_TRACKER_POLL_SECONDS = int(os.environ.get("JOB_TRACKER_POLL_SECONDS", 600))  # 10 min
 ENABLE_SCHEDULER = os.environ.get("ENABLE_SCHEDULER", "true").lower() == "true"
 
 
